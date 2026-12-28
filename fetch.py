@@ -4,7 +4,7 @@
 Usage: python fetch.py <url>
 Output: prints the absolute output dir path on success.
 """
-import sys, os, re, json, shutil, subprocess, urllib.request
+import sys, os, re, json, shutil, subprocess, tempfile, urllib.request
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -275,11 +275,15 @@ def main():
     if plat == "unknown":
         print(f"unsupported url: {url}", file=sys.stderr); sys.exit(2)
 
-    DOWNLOADS.mkdir(exist_ok=True)
+    DOWNLOADS.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = slugify(url.split("?")[0].rstrip("/").split("/")[-1])
     outdir = DOWNLOADS / f"{ts}_{plat}_{slug}"
-    outdir.mkdir(parents=True, exist_ok=True)
+    try:
+        outdir.mkdir()
+    except FileExistsError:
+        # Never mistake a previous run's media for this download.
+        outdir = Path(tempfile.mkdtemp(prefix=f"{outdir.name}_", dir=DOWNLOADS))
 
     meta = fetch_xhs(url, outdir) if plat == "xhs" else fetch_bilibili(url, outdir)
     (outdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))

@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +23,7 @@ class FetchTests(unittest.TestCase):
         self.root = Path(tmp.name).resolve()
 
     def invoke(self, url, status):
+        previous = set(self.root.iterdir())
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.object(fetch, "DOWNLOADS", self.root), patch("sys.argv", ["fetch.py", url]):
             with redirect_stdout(stdout), redirect_stderr(stderr):
@@ -31,7 +33,7 @@ class FetchTests(unittest.TestCase):
                     self.assertEqual(error.exception.code, status)
                 else:
                     fetch.main()
-        (outdir,) = self.root.iterdir()
+        (outdir,) = set(self.root.iterdir()) - previous
         if status:
             self.assertEqual(stdout.getvalue(), "")
             self.assertIn(str(outdir), stderr.getvalue())
@@ -82,6 +84,21 @@ class FetchTests(unittest.TestCase):
         ):
             meta = fetch.fetch_bilibili(BILI, outdir)
         self.assertIn("videoError", meta)
+
+    @patch("fetch.datetime")
+    @patch("fetch.shutil.which", return_value="yt-dlp")
+    def test_retry_cannot_reuse_a_previous_download(self, _which, clock):
+        clock.now.return_value = datetime(2026, 12, 28, 10)
+        previous = self.root / "20261228_100000_bilibili_BVExample"
+        previous.mkdir()
+        (previous / "video.mp4").write_bytes(b"old video")
+        (previous / "content.md").write_text("old report")
+        ok = subprocess.CompletedProcess([], 0, "{}", "")
+        with patch("fetch.run", return_value=ok):
+            meta, _ = self.invoke(BILI, 1)
+        self.assertIn("videoError", meta)
+        self.assertEqual((previous / "content.md").read_text(), "old report")
+        self.assertFalse((previous / "meta.json").exists())
 
     def test_unrecognized_page(self):
         with patch("fetch.http", return_value=("<html></html>", XHS)):
