@@ -55,15 +55,22 @@ def probe_duration(path):
 def extract_frames(video, outdir, duration, n=12):
     outdir.mkdir(exist_ok=True)
     if duration <= 0:
-        run(["ffmpeg", "-i", str(video), "-vf", "fps=1/10", "-q:v", "4",
-             str(outdir / "frame_%03d.jpg"), "-y", "-loglevel", "error"])
-        return
+        # Round up so even a short stream of unknown duration yields a frame.
+        result = run(["ffmpeg", "-i", str(video), "-vf", "fps=1/10:round=up", "-q:v", "4",
+                      str(outdir / "frame_%03d.jpg"), "-y", "-loglevel", "error"])
+        if result.returncode:
+            return []
+        return sorted(p.name for p in outdir.glob("frame_*.jpg") if p.is_file() and p.stat().st_size)
+    frames = []
     step = duration / n
     for i in range(n):
         t = min(step * (i + 0.5), max(0.0, duration - 0.2))
-        run(["ffmpeg", "-ss", f"{t:.2f}", "-i", str(video),
-             "-frames:v", "1", "-q:v", "4",
-             str(outdir / f"frame_{i:02d}.jpg"), "-y", "-loglevel", "error"])
+        frame = outdir / f"frame_{i:02d}.jpg"
+        result = run(["ffmpeg", "-ss", f"{t:.2f}", "-i", str(video),
+                      "-frames:v", "1", "-q:v", "4", str(frame), "-y", "-loglevel", "error"])
+        if not result.returncode and frame.is_file() and frame.stat().st_size:
+            frames.append(frame.name)
+    return frames
 
 
 def dedupe_consecutive(text, max_repeat=2):
@@ -105,6 +112,27 @@ def transcribe(video_path, outdir):
         "srt": srt_path.name if srt_path.is_file() else None,
         "model": WHISPER_MODEL,
     }
+
+
+def process_video(video, meta):
+    meta["videoFile"] = video.name
+    try:
+        duration = meta.get("duration") or probe_duration(video)
+        meta["duration"] = round(duration, 2)
+        # For long Bilibili videos, sample about once per minute (12–36 frames).
+        count = min(max(12, int(duration / 60)), 36) if meta["platform"] == "bilibili" else 12
+        meta["frames"] = extract_frames(video, video.parent / "frames", duration, n=count)
+    except FileNotFoundError as exc:
+        if exc.filename not in ("ffmpeg", "ffprobe"):
+            raise
+        meta["videoError"] = f"{exc.filename} not found — install FFmpeg"
+        return
+    if not meta["frames"]:
+        meta["videoError"] = "ffmpeg produced no usable video frames"
+        return
+    transcript = transcribe(video, video.parent)
+    if transcript:
+        meta["transcript"] = transcript
 
 
 def fetch_xhs(url, outdir):
@@ -152,14 +180,7 @@ def fetch_xhs(url, outdir):
                 return meta
             vp.write_bytes(data)
             del data
-            meta["videoFile"] = "video.mp4"
-            dur = probe_duration(vp)
-            meta["duration"] = round(dur, 2)
-            extract_frames(vp, outdir / "frames", dur)
-            meta["frames"] = sorted(p.name for p in (outdir / "frames").glob("*.jpg") if not p.name.startswith("._"))
-            tr = transcribe(vp, outdir)
-            if tr:
-                meta["transcript"] = tr
+            process_video(vp, meta)
     elif type_ in ("normal", "multi"):
         def _fid(u):
             return u.split("?")[0].rsplit("/", 1)[-1].split("!")[0]
@@ -244,18 +265,7 @@ def fetch_bilibili(url, outdir):
     if not vids:
         meta["videoError"] = "no video file produced"
         return meta
-    vp = vids[0]
-    meta["videoFile"] = vp.name
-    dur = meta["duration"] or probe_duration(vp)
-    meta["duration"] = round(dur, 2)
-    # longer videos get more frames (~1/min, capped 36); short videos stay at 12
-    n = min(max(12, int(dur / 60)), 36)
-    extract_frames(vp, outdir / "frames", dur, n=n)
-    meta["frames"] = sorted(p.name for p in (outdir / "frames").glob("*.jpg")
-                            if not p.name.startswith("._"))
-    tr = transcribe(vp, outdir)
-    if tr:
-        meta["transcript"] = tr
+    process_video(vids[0], meta)
     return meta
 
 

@@ -117,6 +117,57 @@ class FetchTests(unittest.TestCase):
         self.assertIn("videoError", meta)
         self.assertNotIn("videoFile", meta)
 
+    def test_error_page_in_place_of_video_is_not_a_success(self):
+        page = '{"type":"video","masterUrl":"https://example.org/video.mp4"}'
+        failed = subprocess.CompletedProcess([], 1, "", "Invalid data")
+        with patch("fetch.http", side_effect=[(page, XHS), (b"<html>Error</html>", "")]):
+            with patch("fetch.run", return_value=failed), patch(
+                "fetch.transcribe", return_value=None
+            ) as transcribe:
+                meta, stderr = self.invoke(XHS, 1)
+        self.assertIn("ffmpeg", stderr)
+        self.assertIn("videoError", meta)
+        self.assertEqual(meta["frames"], [])
+        self.assertFalse((next(self.root.iterdir()) / "content.md").exists())
+        transcribe.assert_not_called()
+
+    def test_no_usable_frames_after_bilibili_download(self):
+        def run(cmd):
+            if "-o" in cmd:
+                Path(cmd[cmd.index("-o") + 1].replace("%(ext)s", "mp4")).write_bytes(b"bad")
+            if cmd[0] == "ffmpeg":
+                Path(next(arg for arg in cmd if arg.endswith(".jpg"))).touch()
+            return subprocess.CompletedProcess(cmd, 0, '{"duration":12}', "")
+
+        with patch("fetch.shutil.which", return_value="yt-dlp"), patch("fetch.run", side_effect=run):
+            with patch("fetch.transcribe", return_value=None) as transcribe:
+                meta, _ = self.invoke(BILI, 1)
+        self.assertIn("videoError", meta)
+        self.assertEqual(meta["frames"], [])
+        transcribe.assert_not_called()
+
+    def test_missing_ffprobe_preserves_video_metadata(self):
+        page = '{"type":"video","masterUrl":"https://example.org/video.mp4"}'
+        with patch("fetch.http", side_effect=[(page, XHS), (b"video", "")]):
+            with patch("fetch.run", side_effect=FileNotFoundError(2, "not found", "ffprobe")):
+                meta, stderr = self.invoke(XHS, 1)
+        self.assertIn("ffprobe", stderr)
+        self.assertEqual(meta["videoFile"], "video.mp4")
+        self.assertIn("videoError", meta)
+
+    def test_short_video_with_unknown_duration_keeps_its_frame(self):
+        def run(cmd):
+            if cmd[0] == "ffmpeg":
+                frame_pattern = next(arg for arg in cmd if arg.endswith(".jpg"))
+                Path(frame_pattern % 1).write_bytes(b"frame")
+            return subprocess.CompletedProcess(cmd, 0, "N/A", "")
+
+        page = '{"type":"video","masterUrl":"https://example.org/video.mp4"}'
+        with patch("fetch.http", side_effect=[(page, XHS), (b"video", "")]):
+            with patch("fetch.run", side_effect=run), patch("fetch.TRANSCRIBE", False):
+                meta, _ = self.invoke(XHS, 0)
+        self.assertEqual(meta["frames"], ["frame_001.jpg"])
+
     def test_photo_note(self):
         page = '{"type":"normal","urlDefault":"https://example.org/1040g1"}'
         with patch("fetch.http", side_effect=[(page, XHS), (b"image", "")]):
@@ -141,7 +192,9 @@ class FetchTests(unittest.TestCase):
         page = '{"type":"video","masterUrl":"https://example.org/video.mp4"}'
         ok = subprocess.CompletedProcess([], 0, "", "")
         with patch("fetch.http", side_effect=[(page, XHS), (b"video", "")]):
-            with patch("fetch.run", return_value=ok):
+            with patch("fetch.run", return_value=ok), patch(
+                "fetch.extract_frames", return_value=["frame_00.jpg"]
+            ):
                 meta, stderr = self.invoke(XHS, 0)
         self.assertEqual(meta["videoFile"], "video.mp4")
         self.assertIn(meta["transcript"]["error"], stderr)
