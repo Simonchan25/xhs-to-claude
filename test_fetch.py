@@ -1,0 +1,134 @@
+"""Offline checks for fetch.py's command-line contract."""
+
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import fetch
+
+BILI = "https://www.bilibili.com/video/BVExample"
+XHS = "https://www.xiaohongshu.com/explore/abcdef"
+
+
+class FetchTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def invoke(self, url, status):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(fetch, "DOWNLOADS", self.root), patch("sys.argv", ["fetch.py", url]):
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                if status:
+                    with self.assertRaises(SystemExit) as error:
+                        fetch.main()
+                    self.assertEqual(error.exception.code, status)
+                else:
+                    fetch.main()
+        (outdir,) = self.root.iterdir()
+        if status:
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn(str(outdir), stderr.getvalue())
+        else:
+            self.assertEqual(stdout.getvalue(), f"{outdir}\n")
+            self.assertTrue((outdir / "content.md").is_file())
+        return json.loads((outdir / "meta.json").read_text()), stderr.getvalue()
+
+    def test_missing_downloader(self):
+        with patch("fetch.shutil.which", return_value=None):
+            meta, stderr = self.invoke(BILI, 1)
+        self.assertIn("yt-dlp not installed", meta["error"])
+        self.assertIn("yt-dlp not installed", stderr)
+
+    def test_failed_probe_with_empty_stderr(self):
+        failed = subprocess.CompletedProcess([], 1, "", "")
+        with patch("fetch.shutil.which", return_value="yt-dlp"), patch(
+            "fetch.run", return_value=failed
+        ):
+            meta, _ = self.invoke(BILI, 1)
+        self.assertTrue(meta["error"])
+
+    def test_download_failure_preserves_metadata(self):
+        probe = subprocess.CompletedProcess([], 0, '{"title":"示例"}', "")
+        failed = subprocess.CompletedProcess([], 1, "", "download failed")
+        with patch("fetch.shutil.which", return_value="yt-dlp"), patch(
+            "fetch.run", side_effect=[probe, failed]
+        ):
+            meta, stderr = self.invoke(BILI, 1)
+        self.assertEqual(meta["title"], "示例")
+        self.assertIn("download failed", stderr)
+        self.assertEqual(meta["videoError"], "download failed")
+
+    def test_missing_output_after_successful_downloader_exit(self):
+        ok = subprocess.CompletedProcess([], 0, "{}", "")
+        with patch("fetch.shutil.which", return_value="yt-dlp"), patch(
+            "fetch.run", return_value=ok
+        ):
+            meta, _ = self.invoke(BILI, 1)
+        self.assertIn("no video file", meta["videoError"])
+
+    def test_empty_download_is_not_a_video(self):
+        outdir = self.root
+        (outdir / "video.mp4").touch()
+        ok = subprocess.CompletedProcess([], 0, "{}", "")
+        with patch("fetch.shutil.which", return_value="yt-dlp"), patch(
+            "fetch.run", return_value=ok
+        ):
+            meta = fetch.fetch_bilibili(BILI, outdir)
+        self.assertIn("videoError", meta)
+
+    def test_unrecognized_page(self):
+        with patch("fetch.http", return_value=("<html></html>", XHS)):
+            meta, _ = self.invoke(XHS, 1)
+        self.assertTrue(meta["error"])
+
+    def test_video_without_media_url(self):
+        with patch("fetch.http", return_value=('{"type":"video","title":"示例"}', XHS)):
+            meta, _ = self.invoke(XHS, 1)
+        self.assertTrue(meta["videoError"])
+
+    def test_empty_video_response(self):
+        page = '{"type":"video","masterUrl":"https://example.org/video.mp4"}'
+        with patch("fetch.http", side_effect=[(page, XHS), (b"", "")]):
+            meta, _ = self.invoke(XHS, 1)
+        self.assertIn("videoError", meta)
+        self.assertNotIn("videoFile", meta)
+
+    def test_photo_note(self):
+        page = '{"type":"normal","urlDefault":"https://example.org/1040g1"}'
+        with patch("fetch.http", side_effect=[(page, XHS), (b"image", "")]):
+            meta, _ = self.invoke(XHS, 0)
+        self.assertEqual(meta["images"], ["images/00.jpg"])
+
+    def test_empty_note(self):
+        page = '{"type":"normal","urlDefault":"https://example.org/1040g1"}'
+        with patch("fetch.http", side_effect=[(page, XHS), (b"", "")]):
+            meta, _ = self.invoke(XHS, 1)
+        self.assertTrue(meta["error"])
+        self.assertEqual(meta["images"], [])
+
+    def test_text_survives_missing_images(self):
+        with patch("fetch.http", return_value=('{"type":"normal","desc":"正文"}', XHS)):
+            meta, _ = self.invoke(XHS, 0)
+        self.assertEqual(meta["desc"], "正文")
+
+    @patch("fetch.TRANSCRIBE", True)
+    @patch("fetch.shutil.which", return_value="mlx_whisper")
+    def test_missing_transcript_keeps_downloaded_video(self, _which):
+        page = '{"type":"video","masterUrl":"https://example.org/video.mp4"}'
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with patch("fetch.http", side_effect=[(page, XHS), (b"video", "")]):
+            with patch("fetch.run", return_value=ok):
+                meta, stderr = self.invoke(XHS, 0)
+        self.assertEqual(meta["videoFile"], "video.mp4")
+        self.assertIn(meta["transcript"]["error"], stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
