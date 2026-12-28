@@ -186,6 +186,21 @@ class FetchTests(unittest.TestCase):
             meta, _ = self.invoke(XHS, 0)
         self.assertEqual(meta["desc"], "正文")
 
+    def test_escaped_quotes_in_note_text(self):
+        title = '测试 "A" 和 B'
+        desc = '正文包含 "quoted words"。\n路径 C:\\notes\\ 和表情 🎬'
+        author = '作者 "小李"'
+        page = json.dumps(
+            {"type": "normal", "title": title, "desc": desc, "nickname": author},
+            ensure_ascii=False, separators=(",", ":"),
+        )
+        with patch("fetch.http", return_value=(page, XHS)):
+            meta, _ = self.invoke(XHS, 0)
+        report = (next(self.root.iterdir()) / "content.md").read_text()
+        for key, value in (("title", title), ("desc", desc), ("author", author)):
+            self.assertEqual(meta[key], value)
+            self.assertIn(value, report)
+
     @patch("fetch.TRANSCRIBE", True)
     @patch("fetch.shutil.which", return_value="mlx_whisper")
     def test_missing_transcript_keeps_downloaded_video(self, _which):

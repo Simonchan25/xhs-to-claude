@@ -135,17 +135,26 @@ def process_video(video, meta):
         meta["transcript"] = transcript
 
 
+def note_strings(html, field):
+    # Let the JSON decoder find the closing quote, including after escapes.
+    decoder = json.JSONDecoder()
+    for match in re.finditer(rf'"{field}":(?=")', html):
+        try:
+            value, _ = decoder.raw_decode(html, match.end())
+        except json.JSONDecodeError:
+            continue
+        yield value
+
+
 def fetch_xhs(url, outdir):
     html, final = http(url)
-    title_m = re.search(r'"title":"([^"]*)"', html)
-    desc_m = re.search(r'"desc":"([^"]*)"', html)
+    title = next(note_strings(html, "title"), "")
+    desc = next(note_strings(html, "desc"), "")
     type_m = re.search(r'"type":"(video|normal|multi)"', html)
-    title = unesc(title_m.group(1)) if title_m else ""
-    desc = unesc(desc_m.group(1)) if desc_m else ""
     type_ = type_m.group(1) if type_m else "unknown"
 
-    nicks = re.findall(r'"nickname":"([^"]+)"', html)
-    author = Counter(map(unesc, nicks)).most_common(1)[0][0] if nicks else ""
+    nicks = Counter(nick for nick in note_strings(html, "nickname") if nick)
+    author = nicks.most_common(1)[0][0] if nicks else ""
 
     note_id_m = re.search(r"/(?:discovery/item|explore)/([a-f0-9]+)", final)
     note_id = note_id_m.group(1) if note_id_m else ""
