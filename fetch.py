@@ -4,7 +4,7 @@
 Usage: python fetch.py <url>
 Output: prints the absolute output dir path on success.
 """
-import sys, os, re, json, shutil, subprocess, urllib.request
+import sys, os, re, json, shutil, subprocess, tempfile, urllib.request
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -91,15 +91,18 @@ def transcribe(video_path, outdir):
              "--output-dir", str(outdir),
              "--verbose", "False"])
     if r.returncode != 0:
-        return {"error": r.stderr[-500:]}
+        return {"error": r.stderr[-500:].strip() or f"mlx_whisper exited with status {r.returncode}"}
     stem = video_path.stem
     txt_path = outdir / f"{stem}.txt"
-    if txt_path.exists():
+    srt_path = outdir / f"{stem}.srt"
+    if not txt_path.is_file() and not srt_path.is_file():
+        return {"error": "mlx_whisper produced neither a transcript nor subtitles"}
+    if txt_path.is_file():
         cleaned = dedupe_consecutive(txt_path.read_text())
         txt_path.write_text(cleaned)
     return {
-        "txt": f"{stem}.txt" if (outdir / f"{stem}.txt").exists() else None,
-        "srt": f"{stem}.srt" if (outdir / f"{stem}.srt").exists() else None,
+        "txt": txt_path.name if txt_path.is_file() else None,
+        "srt": srt_path.name if srt_path.is_file() else None,
         "model": WHISPER_MODEL,
     }
 
@@ -139,9 +142,16 @@ def fetch_xhs(url, outdir):
             if u not in seen:
                 seen.add(u); uniq.append(u)
         meta["videoUrls"] = uniq
-        if uniq:
+        if not uniq:
+            meta["videoError"] = "no Xiaohongshu video URL found"
+        else:
             vp = outdir / "video.mp4"
-            vp.write_bytes(http(uniq[0], binary=True, referer="https://www.xiaohongshu.com/")[0])
+            data = http(uniq[0], binary=True, referer="https://www.xiaohongshu.com/")[0]
+            if not data:
+                meta["videoError"] = "empty Xiaohongshu video response"
+                return meta
+            vp.write_bytes(data)
+            del data
             meta["videoFile"] = "video.mp4"
             dur = probe_duration(vp)
             meta["duration"] = round(dur, 2)
@@ -177,12 +187,18 @@ def fetch_xhs(url, outdir):
         saved = []
         for i, u in enumerate(uniq[:20]):
             try:
-                (idir / f"{i:02d}.jpg").write_bytes(
-                    http(u, binary=True, referer="https://www.xiaohongshu.com/")[0])
+                data = http(u, binary=True, referer="https://www.xiaohongshu.com/")[0]
+                if not data:
+                    continue
+                (idir / f"{i:02d}.jpg").write_bytes(data)
                 saved.append(f"images/{i:02d}.jpg")
             except Exception:
                 pass
         meta["images"] = saved
+        if not saved and not (title or desc):
+            meta["error"] = "no note text or images found"
+    else:
+        meta["error"] = "unrecognized Xiaohongshu note type"
     return meta
 
 
@@ -192,7 +208,8 @@ def fetch_bilibili(url, outdir):
                 "error": "yt-dlp not installed — run: pip install yt-dlp"}
     probe = run(["yt-dlp", "--dump-single-json", "--no-download", "--no-playlist", url])
     if probe.returncode != 0:
-        return {"platform": "bilibili", "url": url, "error": probe.stderr[-500:]}
+        return {"platform": "bilibili", "url": url,
+                "error": probe.stderr[-500:].strip() or f"yt-dlp probe exited with status {probe.returncode}"}
     info = json.loads(probe.stdout)
     meta = {
         "platform": "bilibili",
@@ -219,11 +236,11 @@ def fetch_bilibili(url, outdir):
               "--quiet", "--no-progress",
               url])
     if dl.returncode != 0:
-        meta["videoError"] = dl.stderr[-500:]
+        meta["videoError"] = dl.stderr[-500:].strip() or f"yt-dlp exited with status {dl.returncode}"
         return meta
     vids = [p for p in outdir.glob("video.*")
             if p.suffix.lower() in (".mp4", ".mkv", ".flv", ".webm")
-            and not p.name.startswith("._")]
+            and p.is_file() and p.stat().st_size > 0]
     if not vids:
         meta["videoError"] = "no video file produced"
         return meta
@@ -258,19 +275,29 @@ def main():
     if plat == "unknown":
         print(f"unsupported url: {url}", file=sys.stderr); sys.exit(2)
 
-    DOWNLOADS.mkdir(exist_ok=True)
+    DOWNLOADS.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     slug = slugify(url.split("?")[0].rstrip("/").split("/")[-1])
     outdir = DOWNLOADS / f"{ts}_{plat}_{slug}"
-    outdir.mkdir(parents=True, exist_ok=True)
+    try:
+        outdir.mkdir()
+    except FileExistsError:
+        # Never mistake a previous run's media for this download.
+        outdir = Path(tempfile.mkdtemp(prefix=f"{outdir.name}_", dir=DOWNLOADS))
 
     meta = fetch_xhs(url, outdir) if plat == "xhs" else fetch_bilibili(url, outdir)
     (outdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
+    error = meta.get("error") or meta.get("videoError")
+    if error:
+        print(f"Fetch failed: {error}\nDetails: {outdir / 'meta.json'}", file=sys.stderr)
+        sys.exit(1)
     body = f"# {meta.get('title','')}\n\n**作者**：{meta.get('author','')}\n**平台**：{meta.get('platform','')}\n**链接**：{meta.get('url','')}\n"
     if meta.get("duration"):
         body += f"**时长**：{meta['duration']}s\n"
     body += f"\n## 文案\n\n{meta.get('desc','')}\n"
     tr = meta.get("transcript") or {}
+    if tr.get("error"):
+        print(f"Transcription failed: {tr['error']}", file=sys.stderr)
     if tr.get("txt"):
         transcript_text = (outdir / tr["txt"]).read_text().strip()
         body += f"\n## 音频转录（whisper）\n\n{transcript_text}\n"

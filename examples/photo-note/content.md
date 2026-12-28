@@ -2,7 +2,7 @@
 
 **作者**：良水量化
 **平台**：xhs
-**链接**：https://www.xiaohongshu.com/discovery/item/69e20a3c000000001a023ae6?app_platform=ios&app_version=9.25&share_from_user_hidden=true&xsec_source=app_share&type=normal&xsec_token=CBGcxsbVM9TmPVCba5JmYhtFWCHJgB4YyjGPXkOezuQaI=&author_share=1&xhsshare=CopyLink&shareRedId=N0pIQkU2RTo2NzUyOTgwNjY0OTdFSThA&apptime=1776433850&share_id=e36e491065fc4412a61e9e43186b8421
+**链接**：https://www.xiaohongshu.com/discovery/item/69e20a3c000000001a023ae6
 
 ## 文案
 

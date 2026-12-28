@@ -2,7 +2,7 @@
 
 **作者**：二憨量化
 **平台**：xhs
-**链接**：https://www.xiaohongshu.com/discovery/item/69e0f015000000001f00010c?app_platform=ios&app_version=9.25&share_from_user_hidden=true&xsec_source=app_share&type=video&xsec_token=CBVXBdQqfmrzd5UboB4xHo29_orB37Pskd1DvyPZ2l6DA=&author_share=1&xhsshare=CopyLink&shareRedId=N0pIQkU2RTo2NzUyOTgwNjY0OTdFSThA&apptime=1776432837&share_id=4ec114ac674848df87725f595cbb14a2
+**链接**：https://www.xiaohongshu.com/discovery/item/69e0f015000000001f00010c
 **时长**：208.31s
 
 ## 文案
