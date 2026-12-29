@@ -7,8 +7,10 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import fetch
 
@@ -104,6 +106,50 @@ class FetchTests(unittest.TestCase):
         with patch("fetch.http", return_value=("<html></html>", XHS)):
             meta, _ = self.invoke(XHS, 1)
         self.assertTrue(meta["error"])
+
+    def test_failed_short_link_has_no_output_directory(self):
+        for url in ("https://xhslink.com/example", "https://b23.tv/example"):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with self.subTest(url=url), patch.object(fetch, "DOWNLOADS", self.root):
+                with patch("sys.argv", ["fetch.py", url]), patch(
+                    "fetch.http", side_effect=URLError(TimeoutError())
+                ), redirect_stdout(stdout), redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as error:
+                        fetch.main()
+                self.assertEqual(error.exception.code, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("timed out", stderr.getvalue())
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_short_link_reuses_the_resolved_note(self):
+        url = "https://xhslink.com/example"
+        page = '{"type":"normal","desc":"正文"}'
+        with patch("fetch.http", return_value=(page, XHS)) as get:
+            meta, _ = self.invoke(url, 0)
+        get.assert_called_once_with(url)
+        self.assertEqual(meta["url"], XHS)
+        self.assertEqual(meta["noteId"], "abcdef")
+        self.assertEqual(meta["desc"], "正文")
+
+    def test_failed_page_request_writes_diagnostics(self):
+        url = XHS + "?signature=private"
+        with patch("fetch.http", side_effect=HTTPError(url, 403, "Forbidden", {}, None)):
+            meta, stderr = self.invoke(url, 1)
+        self.assertIn("HTTP 403", meta["error"])
+        self.assertIn(meta["error"], stderr)
+        self.assertNotIn("signature", stderr)
+        self.assertFalse((next(self.root.iterdir()) / "content.md").exists())
+
+    def test_interrupted_video_keeps_the_note(self):
+        page = '{"type":"video","title":"示例","masterUrl":"https://example.org/video"}'
+        with patch("fetch.http", side_effect=[(page, XHS), IncompleteRead(b"part", 10)]):
+            with patch("fetch.process_video") as process:
+                meta, stderr = self.invoke(XHS, 1)
+        process.assert_not_called()
+        self.assertEqual(meta["title"], "示例")
+        self.assertIn("incomplete", meta["videoError"])
+        self.assertIn(meta["videoError"], stderr)
+        self.assertEqual([p.name for p in next(self.root.iterdir()).iterdir()], ["meta.json"])
 
     def test_video_without_media_url(self):
         with patch("fetch.http", return_value=('{"type":"video","title":"示例"}', XHS)):

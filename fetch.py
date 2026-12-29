@@ -4,10 +4,12 @@
 Usage: python fetch.py <url>
 Output: prints the absolute output dir path on success.
 """
-import sys, os, re, json, shutil, subprocess, tempfile, urllib.request
+import sys, os, re, json, shutil, socket, subprocess, tempfile, urllib.request
 from collections import Counter
 from datetime import datetime
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 
 WHISPER_MODEL = os.environ.get("SHARE_LINK_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
 TRANSCRIBE = os.environ.get("SHARE_LINK_NO_TRANSCRIBE") != "1"
@@ -24,6 +26,19 @@ def http(url, binary=False, referer=None):
     with urllib.request.urlopen(req, timeout=60) as r:
         data = r.read()
         return (data if binary else data.decode("utf-8", "ignore"), r.geturl())
+
+
+def request_error(exc):
+    # Exception messages can contain signed URLs. Report the failure without them.
+    if isinstance(exc, HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, URLError) and isinstance(exc.reason, OSError):
+        exc = exc.reason
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return "request timed out"
+    if isinstance(exc, IncompleteRead):
+        return "incomplete response"
+    return type(exc).__name__
 
 
 def unesc(s):
@@ -146,8 +161,14 @@ def note_strings(html, field):
         yield value
 
 
-def fetch_xhs(url, outdir):
-    html, final = http(url)
+def fetch_xhs(url, outdir, html=None):
+    final = url
+    if html is None:
+        try:
+            html, final = http(url)
+        except (OSError, HTTPException) as exc:
+            return {"platform": "xhs", "url": url,
+                    "error": f"Xiaohongshu page: {request_error(exc)}"}
     title = next(note_strings(html, "title"), "")
     desc = next(note_strings(html, "desc"), "")
     type_m = re.search(r'"type":"(video|normal|multi)"', html)
@@ -183,7 +204,11 @@ def fetch_xhs(url, outdir):
             meta["videoError"] = "no Xiaohongshu video URL found"
         else:
             vp = outdir / "video.mp4"
-            data = http(uniq[0], binary=True, referer="https://www.xiaohongshu.com/")[0]
+            try:
+                data = http(uniq[0], binary=True, referer="https://www.xiaohongshu.com/")[0]
+            except (OSError, HTTPException) as exc:
+                meta["videoError"] = f"Xiaohongshu video: {request_error(exc)}"
+                return meta
             if not data:
                 meta["videoError"] = "empty Xiaohongshu video response"
                 return meta
@@ -288,8 +313,13 @@ def main():
     if len(sys.argv) < 2:
         print("usage: fetch.py <url>", file=sys.stderr); sys.exit(1)
     url = sys.argv[1].strip()
+    html = None
     if "xhslink.com" in url or "b23.tv" in url:
-        _, url = http(url)
+        try:
+            html, url = http(url)
+        except (OSError, HTTPException) as exc:
+            print(f"Short link failed: {request_error(exc)}", file=sys.stderr)
+            sys.exit(1)
     plat = detect(url)
     if plat == "unknown":
         print(f"unsupported url: {url}", file=sys.stderr); sys.exit(2)
@@ -304,7 +334,7 @@ def main():
         # Never mistake a previous run's media for this download.
         outdir = Path(tempfile.mkdtemp(prefix=f"{outdir.name}_", dir=DOWNLOADS))
 
-    meta = fetch_xhs(url, outdir) if plat == "xhs" else fetch_bilibili(url, outdir)
+    meta = fetch_xhs(url, outdir, html) if plat == "xhs" else fetch_bilibili(url, outdir)
     (outdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     error = meta.get("error") or meta.get("videoError")
     if error:
